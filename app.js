@@ -331,12 +331,13 @@ async function shrink(file) {
   return { inlineData: { mimeType: 'image/jpeg', data: c.toDataURL('image/jpeg', .85).split(',')[1] } };
 }
 async function askGemini(key, model, level, files, onChars) {
-  const parts = [{ text: buildPrompt(level) }];
+  const MORE = '\n\n【標註數量（優先於上面「只標重點」的要求）】寧可多標，不要漏標。請逐段、逐句檢查四種類型：每個對該程度有難度的單字、每一個名詞／形容詞／副詞子句、每個連結詞、每個搭配詞與句型都要標出。完成後再從頭檢查一次並補上遺漏。';
+  const parts = [{ text: buildPrompt(level) + MORE }];
   for (const f of files) parts.push(await shrink(f));
   const cfg = { responseMimeType: 'application/json' };
-  if (/^gemini-3/.test(model)) cfg.thinkingConfig = { thinkingLevel: 'low' };
+  if (/^gemini-3/.test(model)) cfg.thinkingConfig = { thinkingLevel: 'high' };
   const ac = new AbortController(); let timer;
-  const alive = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), 90000); };
+  const alive = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), 240000); };
   try {
     alive();
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
@@ -363,7 +364,7 @@ async function askGemini(key, model, level, files, onChars) {
     if (fin !== 'STOP') throw new Error('AI 回應不完整（' + (fin || '連線中斷') + '），請重試');
     return out;
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('超過 90 秒沒有回應，已停止。請重試或改用 gemini-3.5-flash-lite');
+    if (e.name === 'AbortError') throw new Error('超過 4 分鐘沒有回應，已停止。請重試或改用 gemini-3.5-flash-lite');
     throw e;
   } finally { clearTimeout(timer); }
 }
