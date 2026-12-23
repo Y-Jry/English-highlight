@@ -330,18 +330,42 @@ async function shrink(file) {
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
   return { inlineData: { mimeType: 'image/jpeg', data: c.toDataURL('image/jpeg', .85).split(',')[1] } };
 }
-async function askGemini(key, model, level, files) {
+async function askGemini(key, model, level, files, onChars) {
   const parts = [{ text: buildPrompt(level) }];
   for (const f of files) parts.push(await shrink(f));
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } })
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error({ 400: '請求被拒，請檢查 API key', 403: 'API key 無權限', 404: '找不到此模型，請改模型名稱', 429: '已達用量上限，稍後再試', 503: '伺服器忙碌，稍後再試' }[r.status] || `API 錯誤 ${r.status}`);
-  const c = (d.candidates || [])[0] || {};
-  if (c.finishReason && c.finishReason !== 'STOP') throw new Error('AI 回應不完整（' + c.finishReason + '），請減少照片張數');
-  return ((c.content || {}).parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+  const cfg = { responseMimeType: 'application/json' };
+  if (/^gemini-3/.test(model)) cfg.thinkingConfig = { thinkingLevel: 'low' };
+  const ac = new AbortController(); let timer;
+  const alive = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), 90000); };
+  try {
+    alive();
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+      method: 'POST', signal: ac.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ parts }], generationConfig: cfg })
+    });
+    if (!r.ok) throw new Error({ 400: '請求被拒，請檢查 API key', 403: 'API key 無權限', 404: '找不到此模型，請改模型名稱', 429: '已達用量上限，稍後再試', 503: '伺服器忙碌，稍後再試' }[r.status] || `API 錯誤 ${r.status}`);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '', out = '', fin = '';
+    for (;;) {
+      const { done, value } = await rd.read();
+      buf += done ? '\n' : dec.decode(value, { stream: true });
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const l of lines) {
+        if (!l.startsWith('data:')) continue;
+        const d = JSON.parse(l.slice(5));
+        if (d.error) throw new Error('API 錯誤：' + d.error.message);
+        const c = (d.candidates || [])[0] || {};
+        out += ((c.content || {}).parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+        fin = c.finishReason || fin;
+      }
+      if (done) break;
+      alive(); onChars(out.length);
+    }
+    if (fin !== 'STOP') throw new Error('AI 回應不完整（' + (fin || '連線中斷') + '），請重試');
+    return out;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('超過 90 秒沒有回應，已停止。請重試或改用 gemini-3.5-flash-lite');
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 
 /* ---------- 匯入頁 ---------- */
@@ -377,13 +401,16 @@ function viewImport() {
     if (!key) return toast('請先填 API key');
     if (!files.length) return toast('請先選照片');
     localStorage.setItem('hn.gkey', key); localStorage.setItem('hn.model', model); localStorage.setItem('hn.level', level);
-    btn.disabled = true; btn.textContent = '產生中，請勿離開此頁…';
+    btn.disabled = true;
+    let chars = 0; const t0 = Date.now();
+    const tick = () => { btn.textContent = `產生中 ${Math.round((Date.now() - t0) / 1000)} 秒・${chars ? '已收到 ' + chars + ' 字' : '等待回應'}`; };
+    tick(); const iv = setInterval(tick, 1000);
     try {
-      const text = await askGemini(key, model, level, files);
+      const text = await askGemini(key, model, level, files, n => { chars = n; });
       if (!btn.isConnected) return toast('已離開匯入頁，結果未儲存');
       box.value = text; run(text);
     } catch (e) { toast(e.message === 'Failed to fetch' ? '連線失敗，請檢查網路' : e.message); }
-    finally { btn.disabled = false; btn.textContent = '產生重點'; }
+    finally { clearInterval(iv); btn.disabled = false; btn.textContent = '產生重點'; }
   };
 }
 
