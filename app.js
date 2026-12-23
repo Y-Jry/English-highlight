@@ -322,19 +322,46 @@ function viewPrompt() {
   $('#cp').onclick = () => copy(buildPrompt(level));
 }
 
+/* ---------- Gemini 串接（金鑰只存在本機，不可寫進原始碼） ---------- */
+const DEF_MODEL = 'gemini-3.8-flash';
+async function shrink(file) {
+  const img = await createImageBitmap(file), k = Math.min(1, 2000 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  return { inlineData: { mimeType: 'image/jpeg', data: c.toDataURL('image/jpeg', .85).split(',')[1] } };
+}
+async function askGemini(key, model, level, files) {
+  const parts = [{ text: buildPrompt(level) }];
+  for (const f of files) parts.push(await shrink(f));
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } })
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error({ 400: '請求被拒，請檢查 API key', 403: 'API key 無權限', 404: '找不到此模型，請改模型名稱', 429: '已達用量上限，稍後再試', 503: '伺服器忙碌，稍後再試' }[r.status] || `API 錯誤 ${r.status}`);
+  const c = (d.candidates || [])[0] || {};
+  if (c.finishReason && c.finishReason !== 'STOP') throw new Error('AI 回應不完整（' + c.finishReason + '），請減少照片張數');
+  return ((c.content || {}).parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+}
+
 /* ---------- 匯入頁 ---------- */
 function viewImport() {
-  $('#app').innerHTML = `<div class="view"><header class="hero sm"><h1>匯入單元</h1><p>貼上 AI 回傳的 JSON，或選擇 .json 檔</p></header><main>
+  $('#app').innerHTML = `<div class="view"><header class="hero sm"><h1>匯入單元</h1><p>拍照直接產生，或貼上 JSON</p></header><main>
+    <div class="card2"><label class="fl">Gemini API key（只存在這台裝置）</label><input class="inp" id="key" type="password" autocomplete="off" value="${esc(localStorage.getItem('hn.gkey'))}">
+    <label class="fl">模型</label><input class="inp" id="model" value="${esc(localStorage.getItem('hn.model') || DEF_MODEL)}" spellcheck="false">
+    <label class="fl">標記程度</label><select class="inp" id="glv">${Object.keys(LEVELS).map(k => `<option ${k === (localStorage.getItem('hn.level') || '高中') ? 'selected' : ''}>${k}</option>`).join('')}</select>
+    <label class="fl">文章照片／截圖（可多張，依順序選）</label><input class="inp" type="file" id="imgs" accept="image/*" multiple>
+    <button class="btn pri lg" id="gen">產生重點</button></div>
     <div class="card2"><textarea id="jtxt" placeholder='{ "format": "highlight-notes/v1", ... }' spellcheck="false"></textarea>
     <div class="row2"><button class="btn" id="paste">${ic(IC.clip)}貼上</button><button class="btn" id="pick">${ic(IC.file)}選擇檔案</button></div></div>
     <input type="file" id="file" accept=".json,application/json,text/plain" hidden>
-    <button class="btn pri lg" id="go">匯入</button></main></div>${nav('import')}`;
+    <button class="btn lg" id="go">匯入 JSON</button></main></div>${nav('import')}`;
   $('#paste').onclick = async () => { try { $('#jtxt').value = await navigator.clipboard.readText(); } catch (e) { toast('無法讀取剪貼簿，請長按貼上'); } };
   $('#pick').onclick = () => $('#file').click();
   $('#file').onchange = async e => { const f = e.target.files[0]; if (f) $('#jtxt').value = await f.text(); };
-  $('#go').onclick = () => {
+  const run = text => {
     let r;
-    try { r = parseUnit($('#jtxt').value); } catch (e) { toast(e.message); return; }
+    try { r = parseUnit(text); } catch (e) { toast(e.message); return; }
     const u = r.unit;
     units.unshift(u); save();
     if (!r.approx.length && !u.unplaced.length && !r.skipped) { toast(`已匯入 ${u.hls.length} 個重點`); location.hash = '#/u/' + u.id; return; }
@@ -343,6 +370,20 @@ function viewImport() {
       ${u.unplaced.length ? `<p class="mut">以下 ${u.unplaced.length} 個找不到對應位置，已放進單元的「未定位」清單，可在編輯模式手動對應：</p><ul class="rep">${u.unplaced.map(x => `<li>${esc(TYPES[x.type].label)}：${esc(x.texts.join(' … '))}</li>`).join('')}</ul>` : ''}
       ${r.skipped ? `<p class="mut">另有 ${r.skipped} 筆格式不符而略過。</p>` : ''}
       <div class="menu"><a class="btn pri" href="#/u/${u.id}">前往單元</a></div>`);
+  };
+  $('#go').onclick = () => run($('#jtxt').value);
+  $('#gen').onclick = async () => {
+    const btn = $('#gen'), box = $('#jtxt'), key = $('#key').value.trim(), model = $('#model').value.trim() || DEF_MODEL, level = $('#glv').value, files = [...$('#imgs').files];
+    if (!key) return toast('請先填 API key');
+    if (!files.length) return toast('請先選照片');
+    localStorage.setItem('hn.gkey', key); localStorage.setItem('hn.model', model); localStorage.setItem('hn.level', level);
+    btn.disabled = true; btn.textContent = '產生中，請勿離開此頁…';
+    try {
+      const text = await askGemini(key, model, level, files);
+      if (!btn.isConnected) return toast('已離開匯入頁，結果未儲存');
+      box.value = text; run(text);
+    } catch (e) { toast(e.message === 'Failed to fetch' ? '連線失敗，請檢查網路' : e.message); }
+    finally { btn.disabled = false; btn.textContent = '產生重點'; }
   };
 }
 
