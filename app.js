@@ -335,7 +335,7 @@ async function askGemini(key, model, level, files, onChars) {
   const parts = [{ text: buildPrompt(level) + MORE }];
   for (const f of files) parts.push(await shrink(f));
   const cfg = { responseMimeType: 'application/json' };
-  if (/^gemini-3/.test(model)) cfg.thinkingConfig = { thinkingLevel: 'high' };
+  if (/^gemini-3/.test(model)) cfg.thinkingConfig = { thinkingLevel: 'medium', includeThoughts: true };
   const ac = new AbortController(); let timer;
   const alive = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), 240000); };
   try {
@@ -355,11 +355,12 @@ async function askGemini(key, model, level, files, onChars) {
         const d = JSON.parse(l.slice(5));
         if (d.error) throw new Error('API 錯誤：' + d.error.message);
         const c = (d.candidates || [])[0] || {};
+        if (!out && ((c.content || {}).parts || []).some(p => p.thought)) onChars(-1);
         out += ((c.content || {}).parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
         fin = c.finishReason || fin;
       }
       if (done) break;
-      alive(); onChars(out.length);
+      alive(); if (out) onChars(out.length);
     }
     if (fin !== 'STOP') throw new Error('AI 回應不完整（' + (fin || '連線中斷') + '），請重試');
     return out;
@@ -404,7 +405,7 @@ function viewImport() {
     localStorage.setItem('hn.gkey', key); localStorage.setItem('hn.model', model); localStorage.setItem('hn.level', level);
     btn.disabled = true;
     let chars = 0; const t0 = Date.now();
-    const tick = () => { btn.textContent = `產生中 ${Math.round((Date.now() - t0) / 1000)} 秒・${chars ? '已收到 ' + chars + ' 字' : '等待回應'}`; };
+    const tick = () => { btn.textContent = `產生中 ${Math.round((Date.now() - t0) / 1000)} 秒・${chars > 0 ? '已收到 ' + chars + ' 字' : chars ? 'AI 思考中' : '等待回應'}`; };
     tick(); const iv = setInterval(tick, 1000);
     try {
       const text = await askGemini(key, model, level, files, n => { chars = n; });

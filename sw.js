@@ -1,4 +1,4 @@
-const V = 'hn-v6';
+const V = 'hn-v7';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
